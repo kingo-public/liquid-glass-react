@@ -1,27 +1,27 @@
 {
   "name": "liquid-glass-react",
-  "version": "1.1.1",
-  "description": "Apple's Liquid Glass effect for React",
+  "version": "2.0.0",
+  "description": "Apple's Liquid Glass effect for React — works on Chrome, Safari and Firefox",
   "main": "dist/index.js",
   "module": "dist/index.esm.js",
   "types": "dist/index.d.ts",
-  "files": ["dist"],
-  "workspaces": ["liquid-glass"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
     "build": "npm run clean && npm run build:esm && npm run build:cjs && npm run build:types",
-    "build:esm": "esbuild src/index.tsx --bundle --format=esm --outfile=dist/index.esm.js --external:react --external:react-dom",
-    "build:cjs": "esbuild src/index.tsx --bundle --format=cjs --outfile=dist/index.js --external:react --external:react-dom",
+    "build:esm": "esbuild src/index.tsx --bundle --format=esm --outfile=dist/index.esm.js --external:react --external:react-dom --jsx=automatic",
+    "build:cjs": "esbuild src/index.tsx --bundle --format=cjs --outfile=dist/index.js --external:react --external:react-dom --jsx=automatic",
     "build:types": "tsc --emitDeclarationOnly --outDir dist",
     "clean": "rm -rf dist",
-    "dev": "npm run build:esm -- --watch",
-    "prepublishOnly": "npm run build"
+    "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
     "react": ">=18",
     "react-dom": ">=18"
   },
   "devDependencies": {
-    "@biomejs/biome": "^1.9.4",
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
     "esbuild": "^0.19.0",
@@ -29,11 +29,20 @@
     "react-dom": "^18.2.0",
     "typescript": "^5.0.0"
   },
-  "keywords": ["react", "component", "library", "typescript"],
-  "author": "",
+  "keywords": [
+    "react",
+    "component",
+    "library",
+    "typescript",
+    "liquid-glass",
+    "glassmorphism",
+    "backdrop-filter",
+    "safari",
+    "firefox"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": ""
+    "url": "https://github.com/rdev/liquid-glass-react"
   }
 }

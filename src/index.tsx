@@ -1,257 +1,74 @@
-import { type CSSProperties, forwardRef, useCallback, useEffect, useId, useRef, useState } from "react"
-import { ShaderDisplacementGenerator, fragmentShaders } from "./shader-utils"
-import { displacementMap, polarDisplacementMap, prominentDisplacementMap } from "./utils"
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import {
+  type GlassGeometry,
+  type GlassLook,
+  type RefractMode,
+  computeElastic,
+  detectCapabilities,
+  edgeMaskImage,
+  edgeMaskPosition,
+  edgeMaskSize,
+  refractParams,
+} from "./engine"
 
-// Generate shader-based displacement map using shaderUtils
-const generateShaderDisplacementMap = (width: number, height: number): string => {
-  const generator = new ShaderDisplacementGenerator({
-    width,
-    height,
-    fragment: fragmentShaders.liquidGlass,
-  })
+export {
+  computeElastic,
+  detectCapabilities,
+  edgeMaskImage,
+  edgeMaskSize,
+  refractGeometry,
+  refractParams,
+} from "./engine"
+export type { Capabilities, GlassGeometry, GlassLook, RefractMode } from "./engine"
 
-  const dataUrl = generator.updateShader()
-  generator.destroy()
+/* ---------------------------------------------------------------- */
+/* 样式工具                                                          */
+/* ---------------------------------------------------------------- */
 
-  return dataUrl
-}
+const CONTENT_FONT =
+  "500 20px/1 system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif"
 
-const getMap = (mode: "standard" | "polar" | "prominent" | "shader", shaderMapUrl?: string) => {
-  switch (mode) {
-    case "standard":
-      return displacementMap
-    case "polar":
-      return polarDisplacementMap
-    case "prominent":
-      return prominentDisplacementMap
-    case "shader":
-      return shaderMapUrl || displacementMap
-    default:
-      throw new Error(`Invalid mode: ${mode}`)
-  }
-}
+/** Safari 必须 -webkit- 前缀，Chrome/Firefox 用标准属性，两套都写 */
+const backdrop = (value: string): CSSProperties =>
+  ({ backdropFilter: value, WebkitBackdropFilter: value }) as CSSProperties
 
-/* ---------- SVG filter (edge-only displacement) ---------- */
-const GlassFilter: React.FC<{ id: string; displacementScale: number; aberrationIntensity: number; width: number; height: number; mode: "standard" | "polar" | "prominent" | "shader"; shaderMapUrl?: string }> = ({
-  id,
-  displacementScale,
-  aberrationIntensity,
-  width,
-  height,
-  mode,
-  shaderMapUrl,
-}) => (
-  <svg style={{ position: "absolute", width, height }} aria-hidden="true">
-    <defs>
-      <radialGradient id={`${id}-edge-mask`} cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stopColor="black" stopOpacity="0" />
-        <stop offset={`${Math.max(30, 80 - aberrationIntensity * 2)}%`} stopColor="black" stopOpacity="0" />
-        <stop offset="100%" stopColor="white" stopOpacity="1" />
-      </radialGradient>
-      <filter id={id} x="-35%" y="-35%" width="170%" height="170%" colorInterpolationFilters="sRGB">
-        <feImage id="feimage" x="0" y="0" width="100%" height="100%" result="DISPLACEMENT_MAP" href={getMap(mode, shaderMapUrl)} preserveAspectRatio="xMidYMid slice" />
+/** 遮罩双写。多值 mask-size 必须与 mask-image 的层数一一对应。 */
+const edgeMask = (ring: number): CSSProperties =>
+  ({
+    WebkitMaskImage: edgeMaskImage,
+    maskImage: edgeMaskImage,
+    WebkitMaskSize: edgeMaskSize(ring),
+    maskSize: edgeMaskSize(ring),
+    WebkitMaskPosition: edgeMaskPosition,
+    maskPosition: edgeMaskPosition,
+    WebkitMaskRepeat: "no-repeat",
+    maskRepeat: "no-repeat",
+  }) as CSSProperties
 
-        {/* Create edge mask using the displacement map itself */}
-        <feColorMatrix
-          in="DISPLACEMENT_MAP"
-          type="matrix"
-          values="0.3 0.3 0.3 0 0
-                 0.3 0.3 0.3 0 0
-                 0.3 0.3 0.3 0 0
-                 0 0 0 1 0"
-          result="EDGE_INTENSITY"
-        />
-        <feComponentTransfer in="EDGE_INTENSITY" result="EDGE_MASK">
-          <feFuncA type="discrete" tableValues={`0 ${aberrationIntensity * 0.05} 1`} />
-        </feComponentTransfer>
+/* ---------------------------------------------------------------- */
+/* 类型                                                              */
+/* ---------------------------------------------------------------- */
 
-        {/* Original undisplaced image for center */}
-        <feOffset in="SourceGraphic" dx="0" dy="0" result="CENTER_ORIGINAL" />
-
-        {/* Red channel displacement with slight offset */}
-        <feDisplacementMap in="SourceGraphic" in2="DISPLACEMENT_MAP" scale={displacementScale * (mode === "shader" ? 1 : -1)} xChannelSelector="R" yChannelSelector="B" result="RED_DISPLACED" />
-        <feColorMatrix
-          in="RED_DISPLACED"
-          type="matrix"
-          values="1 0 0 0 0
-                 0 0 0 0 0
-                 0 0 0 0 0
-                 0 0 0 1 0"
-          result="RED_CHANNEL"
-        />
-
-        {/* Green channel displacement */}
-        <feDisplacementMap in="SourceGraphic" in2="DISPLACEMENT_MAP" scale={displacementScale * ((mode === "shader" ? 1 : -1) - aberrationIntensity * 0.05)} xChannelSelector="R" yChannelSelector="B" result="GREEN_DISPLACED" />
-        <feColorMatrix
-          in="GREEN_DISPLACED"
-          type="matrix"
-          values="0 0 0 0 0
-                 0 1 0 0 0
-                 0 0 0 0 0
-                 0 0 0 1 0"
-          result="GREEN_CHANNEL"
-        />
-
-        {/* Blue channel displacement with slight offset */}
-        <feDisplacementMap in="SourceGraphic" in2="DISPLACEMENT_MAP" scale={displacementScale * ((mode === "shader" ? 1 : -1) - aberrationIntensity * 0.1)} xChannelSelector="R" yChannelSelector="B" result="BLUE_DISPLACED" />
-        <feColorMatrix
-          in="BLUE_DISPLACED"
-          type="matrix"
-          values="0 0 0 0 0
-                 0 0 0 0 0
-                 0 0 1 0 0
-                 0 0 0 1 0"
-          result="BLUE_CHANNEL"
-        />
-
-        {/* Combine all channels with screen blend mode for chromatic aberration */}
-        <feBlend in="GREEN_CHANNEL" in2="BLUE_CHANNEL" mode="screen" result="GB_COMBINED" />
-        <feBlend in="RED_CHANNEL" in2="GB_COMBINED" mode="screen" result="RGB_COMBINED" />
-
-        {/* Add slight blur to soften the aberration effect */}
-        <feGaussianBlur in="RGB_COMBINED" stdDeviation={Math.max(0.1, 0.5 - aberrationIntensity * 0.1)} result="ABERRATED_BLURRED" />
-
-        {/* Apply edge mask to aberration effect */}
-        <feComposite in="ABERRATED_BLURRED" in2="EDGE_MASK" operator="in" result="EDGE_ABERRATION" />
-
-        {/* Create inverted mask for center */}
-        <feComponentTransfer in="EDGE_MASK" result="INVERTED_MASK">
-          <feFuncA type="table" tableValues="1 0" />
-        </feComponentTransfer>
-        <feComposite in="CENTER_ORIGINAL" in2="INVERTED_MASK" operator="in" result="CENTER_CLEAN" />
-
-        {/* Combine edge aberration with clean center */}
-        <feComposite in="EDGE_ABERRATION" in2="CENTER_CLEAN" operator="over" />
-      </filter>
-    </defs>
-  </svg>
-)
-
-/* ---------- container ---------- */
-const GlassContainer = forwardRef<
-  HTMLDivElement,
-  React.PropsWithChildren<{
-    className?: string
-    style?: React.CSSProperties
-    displacementScale?: number
-    blurAmount?: number
-    saturation?: number
-    aberrationIntensity?: number
-    mouseOffset?: { x: number; y: number }
-    onMouseLeave?: () => void
-    onMouseEnter?: () => void
-    onMouseDown?: () => void
-    onMouseUp?: () => void
-    active?: boolean
-    overLight?: boolean
-    cornerRadius?: number
-    padding?: string
-    glassSize?: { width: number; height: number }
-    onClick?: () => void
-    mode?: "standard" | "polar" | "prominent" | "shader"
-  }>
->(
-  (
-    {
-      children,
-      className = "",
-      style,
-      displacementScale = 25,
-      blurAmount = 12,
-      saturation = 180,
-      aberrationIntensity = 2,
-      onMouseEnter,
-      onMouseLeave,
-      onMouseDown,
-      onMouseUp,
-      active = false,
-      overLight = false,
-      cornerRadius = 999,
-      padding = "24px 32px",
-      glassSize = { width: 270, height: 69 },
-      onClick,
-      mode = "standard",
-    },
-    ref,
-  ) => {
-    const filterId = useId()
-    const [shaderMapUrl, setShaderMapUrl] = useState<string>("")
-
-    const isFirefox = navigator.userAgent.toLowerCase().includes("firefox")
-
-    // Generate shader displacement map when in shader mode
-    useEffect(() => {
-      if (mode === "shader") {
-        const url = generateShaderDisplacementMap(glassSize.width, glassSize.height)
-        setShaderMapUrl(url)
-      }
-    }, [mode, glassSize.width, glassSize.height])
-
-    const backdropStyle = {
-      filter: isFirefox ? null : `url(#${filterId})`,
-      backdropFilter: `blur(${(overLight ? 12 : 4) + blurAmount * 32}px) saturate(${saturation}%)`,
-    }
-
-    return (
-      <div ref={ref} className={`relative ${className} ${active ? "active" : ""} ${Boolean(onClick) ? "cursor-pointer" : ""}`} style={style} onClick={onClick}>
-        <GlassFilter mode={mode} id={filterId} displacementScale={displacementScale} aberrationIntensity={aberrationIntensity} width={glassSize.width} height={glassSize.height} shaderMapUrl={shaderMapUrl} />
-
-        <div
-          className="glass"
-          style={{
-            borderRadius: `${cornerRadius}px`,
-            position: "relative",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "24px",
-            padding,
-            overflow: "hidden",
-            transition: "all 0.2s ease-in-out",
-            boxShadow: overLight ? "0px 16px 70px rgba(0, 0, 0, 0.75)" : "0px 12px 40px rgba(0, 0, 0, 0.25)",
-          }}
-          onMouseEnter={onMouseEnter}
-          onMouseLeave={onMouseLeave}
-          onMouseDown={onMouseDown}
-          onMouseUp={onMouseUp}
-        >
-          {/* backdrop layer that gets wiggly */}
-          <span
-            className="glass__warp"
-            style={
-              {
-                ...backdropStyle,
-                position: "absolute",
-                inset: "0",
-              } as CSSProperties
-            }
-          />
-
-          {/* user content stays sharp */}
-          <div
-            className="transition-all duration-150 ease-in-out text-white"
-            style={{
-              position: "relative",
-              zIndex: 1,
-              font: "500 20px/1 system-ui",
-              textShadow: overLight ? "0px 2px 12px rgba(0, 0, 0, 0)" : "0px 2px 12px rgba(0, 0, 0, 0.4)",
-            }}
-          >
-            {children}
-          </div>
-        </div>
-      </div>
-    )
-  },
-)
-
-GlassContainer.displayName = "GlassContainer"
-
-interface LiquidGlassProps {
+export interface LiquidGlassProps {
   children: React.ReactNode
+  /** 折射强度 0..220（旧版 0..200 语义保留） */
   displacementScale?: number
+  /** 磨砂强度 0..1 */
   blurAmount?: number
+  /** 背景饱和度 % */
   saturation?: number
+  /** 色散强度 0..20 */
   aberrationIntensity?: number
+  /** 跟手弹性 0..1 */
   elasticity?: number
   cornerRadius?: number
   globalMousePos?: { x: number; y: number }
@@ -261,9 +78,19 @@ interface LiquidGlassProps {
   padding?: string
   style?: React.CSSProperties
   overLight?: boolean
-  mode?: "standard" | "polar" | "prominent" | "shader"
+  mode?: RefractMode
   onClick?: () => void
+  /** 关闭跟手形变（长列表 / 低性能设备） */
+  disableElastic?: boolean
+  /** 尊重 prefers-reduced-transparency，退化到实色玻璃 */
+  respectReducedTransparency?: boolean
+  /** 强制使用实色玻璃（不支持 backdrop-filter 时自动生效） */
+  opaque?: boolean
 }
+
+/* ---------------------------------------------------------------- */
+/* 主组件                                                            */
+/* ---------------------------------------------------------------- */
 
 export default function LiquidGlass({
   children,
@@ -278,335 +105,350 @@ export default function LiquidGlass({
   mouseContainer = null,
   className = "",
   padding = "24px 32px",
-  overLight = false,
   style = {},
+  overLight = false,
   mode = "standard",
   onClick,
+  disableElastic = false,
+  respectReducedTransparency = true,
+  opaque = false,
 }: LiquidGlassProps) {
-  const glassRef = useRef<HTMLDivElement>(null)
-  const [isHovered, setIsHovered] = useState(false)
-  const [isActive, setIsActive] = useState(false)
-  const [glassSize, setGlassSize] = useState({ width: 270, height: 69 })
-  const [internalGlobalMousePos, setInternalGlobalMousePos] = useState({ x: 0, y: 0 })
-  const [internalMouseOffset, setInternalMouseOffset] = useState({ x: 0, y: 0 })
+  const rootRef = useRef<HTMLDivElement>(null)
+  const shellRef = useRef<HTMLDivElement>(null)
 
-  // Use external mouse position if provided, otherwise use internal
-  const globalMousePos = externalGlobalMousePos || internalGlobalMousePos
-  const mouseOffset = externalMouseOffset || internalMouseOffset
+  // useId 在 React 18 会产出 ":r1:"，直接塞进选择器/url() 会解析失败，先净化
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "")
 
-  // Internal mouse tracking
-  const handleMouseMove = useCallback(
-    (e: MouseEvent) => {
-      const container = mouseContainer?.current || glassRef.current
-      if (!container) {
-        return
-      }
+  const [geometry, setGeometry] = useState<GlassGeometry>({
+    width: 0,
+    height: 0,
+    cornerRadius,
+  })
+  const [hovered, setHovered] = useState(false)
+  const [pressed, setPressed] = useState(false)
+  const [proximity, setProximity] = useState(0)
+  const [reducedTransparency, setReducedTransparency] = useState(false)
 
-      const rect = container.getBoundingClientRect()
-      const centerX = rect.left + rect.width / 2
-      const centerY = rect.top + rect.height / 2
+  const pointer = useRef({ x: -9999, y: -9999 })
+  const rafRef = useRef<number | null>(null)
 
-      setInternalMouseOffset({
-        x: ((e.clientX - centerX) / rect.width) * 100,
-        y: ((e.clientY - centerY) / rect.height) * 100,
-      })
+  const caps = useMemo(() => detectCapabilities(), [])
+  const useOpaque = opaque || !caps.backdropSupported || reducedTransparency
 
-      setInternalGlobalMousePos({
-        x: e.clientX,
-        y: e.clientY,
-      })
-    },
-    [mouseContainer],
-  )
+  // 原库是「绝对定位 + translate(-50%,-50%) 居中」的用法。
+  // 用户显式给了 position/top/left 时沿用；否则走普通文档流，避免在 flex/grid 里错位。
+  const centered =
+    style.position === "absolute" ||
+    style.position === "fixed" ||
+    style.top !== undefined ||
+    style.left !== undefined
 
-  // Set up mouse tracking if no external mouse position is provided
+  /* ---- prefers-reduced-transparency ---- */
   useEffect(() => {
-    if (externalGlobalMousePos && externalMouseOffset) {
-      // External mouse tracking is provided, don't set up internal tracking
-      return
+    if (!respectReducedTransparency) return
+    if (typeof window === "undefined" || !window.matchMedia) return
+    const mq = window.matchMedia("(prefers-reduced-transparency: reduce)")
+    const apply = () => setReducedTransparency(Boolean(mq.matches))
+    apply()
+    mq.addEventListener?.("change", apply)
+    return () => mq.removeEventListener?.("change", apply)
+  }, [respectReducedTransparency])
+
+  /* ---- 尺寸测量 ---- */
+  useLayoutEffect(() => {
+    const el = shellRef.current
+    if (!el) return
+
+    const measure = () => {
+      const rect = el.getBoundingClientRect()
+      if (rect.width < 1 || rect.height < 1) return
+      setGeometry((prev) =>
+        Math.abs(prev.width - rect.width) < 0.5 &&
+        Math.abs(prev.height - rect.height) < 0.5 &&
+        prev.cornerRadius === cornerRadius
+          ? prev
+          : { width: rect.width, height: rect.height, cornerRadius },
+      )
     }
 
-    const container = mouseContainer?.current || glassRef.current
-    if (!container) {
-      return
+    measure()
+
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure)
+      return () => window.removeEventListener("resize", measure)
     }
 
-    container.addEventListener("mousemove", handleMouseMove)
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    window.addEventListener("resize", measure)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener("resize", measure)
+    }
+  }, [cornerRadius])
+
+  /* ---- 跟手：rAF 节流，只写 transform，不触发重渲染 ---- */
+  const flush = useCallback(() => {
+    rafRef.current = null
+    const root = rootRef.current
+    const shell = shellRef.current
+    if (!root || !shell) return
+
+    const rect = shell.getBoundingClientRect()
+    const e = disableElastic
+      ? { scaleX: 1, scaleY: 1, translateX: 0, translateY: 0, proximity: 0 }
+      : computeElastic({ pointer: pointer.current, rect, elasticity })
+
+    const press = pressed && Boolean(onClick) ? 0.965 : 1
+    const shift = centered ? "translate(-50%, -50%) " : ""
+    root.style.transform =
+      `${shift}translate(${e.translateX.toFixed(2)}px, ${e.translateY.toFixed(2)}px) ` +
+      `scale(${(e.scaleX * press).toFixed(4)}, ${(e.scaleY * press).toFixed(4)})`
+
+    const next = Math.round(e.proximity * 100) / 100
+    setProximity((prev) => (prev === next ? prev : next))
+  }, [disableElastic, elasticity, pressed, onClick, centered])
+
+  const schedule = useCallback(() => {
+    if (rafRef.current !== null) return
+    rafRef.current = requestAnimationFrame(flush)
+  }, [flush])
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+    const host = mouseContainer?.current ?? window
+    const shell = shellRef.current
+
+    const onMove = (event: Event) => {
+      const pe = event as PointerEvent
+      pointer.current = { x: pe.clientX, y: pe.clientY }
+      schedule()
+    }
+    const onDown = () => setPressed(true)
+    const onUp = () => setPressed(false)
+
+    host.addEventListener("pointermove", onMove, { passive: true })
+    window.addEventListener("pointerup", onUp, { passive: true })
+    window.addEventListener("pointercancel", onUp, { passive: true })
+    shell?.addEventListener("pointerdown", onDown, { passive: true })
 
     return () => {
-      container.removeEventListener("mousemove", handleMouseMove)
+      host.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onUp)
+      window.removeEventListener("pointercancel", onUp)
+      shell?.removeEventListener("pointerdown", onDown)
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
     }
-  }, [handleMouseMove, mouseContainer, externalGlobalMousePos, externalMouseOffset])
+  }, [mouseContainer, schedule])
 
-  // Calculate directional scaling based on mouse position
-  const calculateDirectionalScale = useCallback(() => {
-    if (!globalMousePos.x || !globalMousePos.y || !glassRef.current) {
-      return "scale(1)"
-    }
-
-    const rect = glassRef.current.getBoundingClientRect()
-    const pillCenterX = rect.left + rect.width / 2
-    const pillCenterY = rect.top + rect.height / 2
-    const pillWidth = glassSize.width
-    const pillHeight = glassSize.height
-
-    const deltaX = globalMousePos.x - pillCenterX
-    const deltaY = globalMousePos.y - pillCenterY
-
-    // Calculate distance from mouse to pill edges (not center)
-    const edgeDistanceX = Math.max(0, Math.abs(deltaX) - pillWidth / 2)
-    const edgeDistanceY = Math.max(0, Math.abs(deltaY) - pillHeight / 2)
-    const edgeDistance = Math.sqrt(edgeDistanceX * edgeDistanceX + edgeDistanceY * edgeDistanceY)
-
-    // Activation zone: 200px from edges
-    const activationZone = 200
-
-    // If outside activation zone, no effect
-    if (edgeDistance > activationZone) {
-      return "scale(1)"
-    }
-
-    // Calculate fade-in factor (1 at edge, 0 at activation zone boundary)
-    const fadeInFactor = 1 - edgeDistance / activationZone
-
-    // Normalize the deltas for direction
-    const centerDistance = Math.sqrt(deltaX * deltaX + deltaY * deltaY)
-    if (centerDistance === 0) {
-      return "scale(1)"
-    }
-
-    const normalizedX = deltaX / centerDistance
-    const normalizedY = deltaY / centerDistance
-
-    // Calculate stretch factors with fade-in
-    const stretchIntensity = Math.min(centerDistance / 300, 1) * elasticity * fadeInFactor
-
-    // X-axis scaling: stretch horizontally when moving left/right, compress when moving up/down
-    const scaleX = 1 + Math.abs(normalizedX) * stretchIntensity * 0.3 - Math.abs(normalizedY) * stretchIntensity * 0.15
-
-    // Y-axis scaling: stretch vertically when moving up/down, compress when moving left/right
-    const scaleY = 1 + Math.abs(normalizedY) * stretchIntensity * 0.3 - Math.abs(normalizedX) * stretchIntensity * 0.15
-
-    return `scaleX(${Math.max(0.8, scaleX)}) scaleY(${Math.max(0.8, scaleY)})`
-  }, [globalMousePos, elasticity, glassSize])
-
-  // Helper function to calculate fade-in factor based on distance from element edges
-  const calculateFadeInFactor = useCallback(() => {
-    if (!globalMousePos.x || !globalMousePos.y || !glassRef.current) {
-      return 0
-    }
-
-    const rect = glassRef.current.getBoundingClientRect()
-    const pillCenterX = rect.left + rect.width / 2
-    const pillCenterY = rect.top + rect.height / 2
-    const pillWidth = glassSize.width
-    const pillHeight = glassSize.height
-
-    const edgeDistanceX = Math.max(0, Math.abs(globalMousePos.x - pillCenterX) - pillWidth / 2)
-    const edgeDistanceY = Math.max(0, Math.abs(globalMousePos.y - pillCenterY) - pillHeight / 2)
-    const edgeDistance = Math.sqrt(edgeDistanceX * edgeDistanceX + edgeDistanceY * edgeDistanceY)
-
-    const activationZone = 200
-    return edgeDistance > activationZone ? 0 : 1 - edgeDistance / activationZone
-  }, [globalMousePos, glassSize])
-
-  // Helper function to calculate elastic translation
-  const calculateElasticTranslation = useCallback(() => {
-    if (!glassRef.current) {
-      return { x: 0, y: 0 }
-    }
-
-    const fadeInFactor = calculateFadeInFactor()
-    const rect = glassRef.current.getBoundingClientRect()
-    const pillCenterX = rect.left + rect.width / 2
-    const pillCenterY = rect.top + rect.height / 2
-
-    return {
-      x: (globalMousePos.x - pillCenterX) * elasticity * 0.1 * fadeInFactor,
-      y: (globalMousePos.y - pillCenterY) * elasticity * 0.1 * fadeInFactor,
-    }
-  }, [globalMousePos, elasticity, calculateFadeInFactor])
-
-  // Update glass size whenever component mounts or window resizes
   useEffect(() => {
-    const updateGlassSize = () => {
-      if (glassRef.current) {
-        const rect = glassRef.current.getBoundingClientRect()
-        setGlassSize({ width: rect.width, height: rect.height })
-      }
-    }
+    schedule()
+  }, [pressed, schedule])
 
-    updateGlassSize()
-    window.addEventListener("resize", updateGlassSize)
-    return () => window.removeEventListener("resize", updateGlassSize)
-  }, [])
+  /* ---- 外部鼠标位置 ---- */
+  useEffect(() => {
+    if (!externalGlobalMousePos || !externalMouseOffset) return
+    pointer.current = externalGlobalMousePos
+    schedule()
+  }, [externalGlobalMousePos, externalMouseOffset, schedule])
 
-  const transformStyle = `translate(calc(-50% + ${calculateElasticTranslation().x}px), calc(-50% + ${calculateElasticTranslation().y}px)) ${isActive && Boolean(onClick) ? "scale(0.96)" : calculateDirectionalScale()}`
+  const look: GlassLook = useMemo(
+    () => ({ displacementScale, blurAmount, saturation, aberrationIntensity, overLight, mode }),
+    [displacementScale, blurAmount, saturation, aberrationIntensity, overLight, mode],
+  )
 
-  const baseStyle = {
+  const p = useMemo(() => refractParams(look, geometry), [look, geometry])
+  const angle = 135 + (externalMouseOffset?.x ?? 0) * 1.2
+
+  const baseStyle: CSSProperties = {
     ...style,
-    transform: transformStyle,
-    transition: "all ease-out 0.2s",
-  }
-
-  const positionStyles = {
-    position: baseStyle.position || "relative",
-    top: baseStyle.top || "50%",
-    left: baseStyle.left || "50%",
+    position: style.position || "relative",
+    ...(centered ? { top: style.top ?? "50%", left: style.left ?? "50%" } : {}),
   }
 
   return (
-    <>
-      {/* Over light effect */}
-      <div
-        className={`bg-black transition-all duration-150 ease-in-out pointer-events-none ${overLight ? "opacity-20" : "opacity-0"}`}
-        style={{
-          ...positionStyles,
-          height: glassSize.height,
-          width: glassSize.width,
-          borderRadius: `${cornerRadius}px`,
-          transform: baseStyle.transform,
-          transition: baseStyle.transition,
-        }}
-      />
-      <div
-        className={`bg-black transition-all duration-150 ease-in-out pointer-events-none mix-blend-overlay ${overLight ? "opacity-100" : "opacity-0"}`}
-        style={{
-          ...positionStyles,
-          height: glassSize.height,
-          width: glassSize.width,
-          borderRadius: `${cornerRadius}px`,
-          transform: baseStyle.transform,
-          transition: baseStyle.transition,
-        }}
-      />
-
-      <GlassContainer
-        ref={glassRef}
-        className={className}
-        style={baseStyle}
-        cornerRadius={cornerRadius}
-        displacementScale={overLight ? displacementScale * 0.5 : displacementScale}
-        blurAmount={blurAmount}
-        saturation={saturation}
-        aberrationIntensity={aberrationIntensity}
-        glassSize={glassSize}
-        padding={padding}
-        mouseOffset={mouseOffset}
-        onMouseEnter={() => setIsHovered(true)}
-        onMouseLeave={() => setIsHovered(false)}
-        onMouseDown={() => setIsActive(true)}
-        onMouseUp={() => setIsActive(false)}
-        active={isActive}
-        overLight={overLight}
-        onClick={onClick}
-        mode={mode}
-      >
-        {children}
-      </GlassContainer>
-
-      {/* Border layer 1 - extracted from glass container */}
+    <div
+      ref={rootRef}
+      className={className}
+      data-lg-engine={caps.engine}
+      data-lg-uid={uid}
+      data-lg-opaque={useOpaque ? "" : undefined}
+      style={{
+        ...baseStyle,
+        transform: centered ? "translate(-50%, -50%)" : "none",
+        transition: "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1)",
+        willChange: "transform",
+        cursor: onClick ? "pointer" : undefined,
+        display: "inline-block",
+      }}
+      onClick={onClick}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+    >
+      {/* 描边环：content-box 差集。Safari 用 -webkit-mask-composite:xor，
+          Chrome/Firefox 用 mask-composite:exclude。两套同时写，各取所需。 */}
       <span
+        aria-hidden
         style={{
-          ...positionStyles,
-          height: glassSize.height,
-          width: glassSize.width,
+          position: "absolute",
+          inset: 0,
           borderRadius: `${cornerRadius}px`,
-          transform: baseStyle.transform,
-          transition: baseStyle.transition,
           pointerEvents: "none",
+          padding: "1.5px",
+          WebkitMask: "linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0)",
+          WebkitMaskComposite: "xor",
+          mask: "linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0)",
+          maskComposite: "exclude",
+          background: `linear-gradient(${angle}deg,
+            rgba(255,255,255,0) 0%,
+            rgba(255,255,255,${(0.16 + proximity * 0.12).toFixed(3)}) 30%,
+            rgba(255,255,255,${(0.46 + proximity * 0.2).toFixed(3)}) 62%,
+            rgba(255,255,255,0) 100%)`,
           mixBlendMode: "screen",
-          opacity: 0.2,
-          padding: "1.5px",
-          WebkitMask: "linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0)",
-          WebkitMaskComposite: "xor",
-          maskComposite: "exclude",
-          boxShadow: "0 0 0 0.5px rgba(255, 255, 255, 0.5) inset, 0 1px 3px rgba(255, 255, 255, 0.25) inset, 0 1px 4px rgba(0, 0, 0, 0.35)",
-          background: `linear-gradient(
-          ${135 + mouseOffset.x * 1.2}deg,
-          rgba(255, 255, 255, 0.0) 0%,
-          rgba(255, 255, 255, ${0.12 + Math.abs(mouseOffset.x) * 0.008}) ${Math.max(10, 33 + mouseOffset.y * 0.3)}%,
-          rgba(255, 255, 255, ${0.4 + Math.abs(mouseOffset.x) * 0.012}) ${Math.min(90, 66 + mouseOffset.y * 0.4)}%,
-          rgba(255, 255, 255, 0.0) 100%
-        )`,
+          opacity: 0.85,
+          transition: "opacity 0.2s ease-out",
         }}
       />
 
-      {/* Border layer 2 - duplicate with mix-blend-overlay */}
-      <span
-        style={{
-          ...positionStyles,
-          height: glassSize.height,
-          width: glassSize.width,
-          borderRadius: `${cornerRadius}px`,
-          transform: baseStyle.transform,
-          transition: baseStyle.transition,
-          pointerEvents: "none",
-          mixBlendMode: "overlay",
-          padding: "1.5px",
-          WebkitMask: "linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0)",
-          WebkitMaskComposite: "xor",
-          maskComposite: "exclude",
-          boxShadow: "0 0 0 0.5px rgba(255, 255, 255, 0.5) inset, 0 1px 3px rgba(255, 255, 255, 0.25) inset, 0 1px 4px rgba(0, 0, 0, 0.35)",
-          background: `linear-gradient(
-          ${135 + mouseOffset.x * 1.2}deg,
-          rgba(255, 255, 255, 0.0) 0%,
-          rgba(255, 255, 255, ${0.32 + Math.abs(mouseOffset.x) * 0.008}) ${Math.max(10, 33 + mouseOffset.y * 0.3)}%,
-          rgba(255, 255, 255, ${0.6 + Math.abs(mouseOffset.x) * 0.012}) ${Math.min(90, 66 + mouseOffset.y * 0.4)}%,
-          rgba(255, 255, 255, 0.0) 100%
-        )`,
-        }}
-      />
-
-      {/* Hover effects */}
+      {/* 悬停 / 按压高光 */}
       {Boolean(onClick) && (
-        <>
-          <div
-            style={{
-              ...positionStyles,
-              height: glassSize.height,
-              width: glassSize.width + 1,
-              borderRadius: `${cornerRadius}px`,
-              transform: baseStyle.transform,
-              pointerEvents: "none",
-              transition: "all 0.2s ease-out",
-              opacity: isHovered || isActive ? 0.5 : 0,
-              backgroundImage: "radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0) 50%)",
-              mixBlendMode: "overlay",
-            }}
-          />
-          <div
-            style={{
-              ...positionStyles,
-              height: glassSize.height,
-              width: glassSize.width + 1,
-              borderRadius: `${cornerRadius}px`,
-              transform: baseStyle.transform,
-              pointerEvents: "none",
-              transition: "all 0.2s ease-out",
-              opacity: isActive ? 0.5 : 0,
-              backgroundImage: "radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0) 80%)",
-              mixBlendMode: "overlay",
-            }}
-          />
-          <div
-            style={{
-              ...baseStyle,
-              height: glassSize.height,
-              width: glassSize.width + 1,
-              borderRadius: `${cornerRadius}px`,
-              position: baseStyle.position,
-              top: baseStyle.top,
-              left: baseStyle.left,
-              pointerEvents: "none",
-              transition: "all 0.2s ease-out",
-              opacity: isHovered ? 0.4 : isActive ? 0.8 : 0,
-              backgroundImage: "radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0) 100%)",
-              mixBlendMode: "overlay",
-            }}
-          />
-        </>
+        <span
+          aria-hidden
+          style={{
+            position: "absolute",
+            inset: 0,
+            borderRadius: `${cornerRadius}px`,
+            pointerEvents: "none",
+            mixBlendMode: "overlay",
+            backgroundImage:
+              "radial-gradient(circle at 50% 0%, rgba(255,255,255,0.85) 0%, rgba(255,255,255,0) 70%)",
+            opacity: pressed ? 0.55 : hovered ? 0.32 : 0,
+            transition: "opacity 0.18s ease-out",
+          }}
+        />
       )}
-    </>
+
+      <div
+        ref={shellRef}
+        style={{
+          position: "relative",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "24px",
+          padding,
+          borderRadius: `${cornerRadius}px`,
+          overflow: "hidden",
+          isolation: "isolate",
+          WebkitBackfaceVisibility: "hidden",
+          boxShadow: overLight
+            ? "0 16px 70px rgba(0,0,0,0.72), 0 2px 8px rgba(0,0,0,0.32)"
+            : "0 14px 44px rgba(0,0,0,0.30), 0 2px 6px rgba(0,0,0,0.14)",
+          transition: "box-shadow 0.24s ease-out",
+        }}
+      >
+        {/* 1. 磨砂底 */}
+        <span
+          aria-hidden
+          style={{
+            ...backdrop(
+              useOpaque ? "none" : `blur(${p.blur.toFixed(2)}px) saturate(${p.saturation.toFixed(0)}%)`,
+            ),
+            position: "absolute",
+            inset: 0,
+            borderRadius: "inherit",
+            background: useOpaque
+              ? overLight
+                ? "rgba(10,12,18,0.86)"
+                : "rgba(26,28,38,0.72)"
+              : p.tint,
+            transition: "background 0.2s ease-out",
+          }}
+        />
+
+        {/* 2. 边缘透镜：遮罩挂在自己身上、只用 CSS 渐变 */}
+        {!useOpaque && geometry.width > 0 && (
+          <span
+            aria-hidden
+            style={{
+              ...backdrop(
+                `blur(0px) saturate(${(p.saturation * 1.15).toFixed(0)}%) brightness(1.10)`,
+              ),
+              ...edgeMask(p.ring),
+              position: "absolute",
+              inset: 0,
+              borderRadius: "inherit",
+              pointerEvents: "none",
+              transform: `scale(${p.lens.toFixed(4)})`,
+              transformOrigin: "center center",
+            }}
+          />
+        )}
+
+        {/* 3. 色散 */}
+        {p.dispersionAlpha > 0.005 && (
+          <>
+            <span
+              aria-hidden
+              style={{
+                position: "absolute",
+                inset: 0,
+                borderRadius: "inherit",
+                pointerEvents: "none",
+                mixBlendMode: "screen",
+                filter: "blur(0.45px)",
+                boxShadow: `inset ${p.dispersionWidth.toFixed(2)}px 0 0 rgba(255,58,96,${p.dispersionAlpha.toFixed(3)}), inset 0 ${p.dispersionWidth.toFixed(2)}px 0 rgba(255,58,96,${(p.dispersionAlpha * 0.7).toFixed(3)})`,
+              }}
+            />
+            <span
+              aria-hidden
+              style={{
+                position: "absolute",
+                inset: 0,
+                borderRadius: "inherit",
+                pointerEvents: "none",
+                mixBlendMode: "screen",
+                filter: "blur(0.45px)",
+                boxShadow: `inset ${(-p.dispersionWidth).toFixed(2)}px 0 0 rgba(56,140,255,${p.dispersionAlpha.toFixed(3)}), inset 0 ${(-p.dispersionWidth).toFixed(2)}px 0 rgba(56,140,255,${(p.dispersionAlpha * 0.7).toFixed(3)})`,
+              }}
+            />
+          </>
+        )}
+
+        {/* 4. 镜面高光 / 玻璃厚度 */}
+        <span
+          aria-hidden
+          style={{
+            position: "absolute",
+            inset: 0,
+            borderRadius: "inherit",
+            pointerEvents: "none",
+            background: `linear-gradient(180deg,
+              rgba(255,255,255,${(0.2 * p.specular).toFixed(3)}) 0%,
+              rgba(255,255,255,${(0.055 * p.specular).toFixed(3)}) 16%,
+              rgba(255,255,255,0) 40%,
+              rgba(255,255,255,0) 68%,
+              rgba(255,255,255,${(0.09 * p.specular).toFixed(3)}) 100%)`,
+            boxShadow: `inset 0 1px 0 rgba(255,255,255,${(0.55 * p.specular).toFixed(3)}),
+                        inset 0 -1px 0 rgba(255,255,255,${(0.14 * p.specular).toFixed(3)}),
+                        inset 0 0 18px rgba(255,255,255,${(0.05 + 0.06 * proximity).toFixed(3)})`,
+          }}
+        />
+
+        {/* 5. 内容 */}
+        <div
+          style={{
+            position: "relative",
+            zIndex: 1,
+            font: CONTENT_FONT,
+            color: "#fff",
+            textShadow: overLight ? "0 1px 10px rgba(0,0,0,0.35)" : "0 1px 10px rgba(0,0,0,0.42)",
+          }}
+        >
+          {children}
+        </div>
+      </div>
+    </div>
   )
 }
+
+export { LiquidGlass }
