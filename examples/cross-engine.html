@@ -1,0 +1,1067 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Liquid Glass · Safari / Firefox 跨引擎重写</title>
+<style>
+  :root {
+    --bg-0: #05060a;
+    --bg-1: #0b1020;
+    --fg: #eef2ff;
+    --muted: rgba(238, 242, 255, 0.56);
+    --line: rgba(255, 255, 255, 0.10);
+    --accent: #6ee7ff;
+    --accent-2: #ff7ac6;
+
+    /* 玻璃默认参数（会被 JS 覆盖） */
+    --lg-radius: 999px;
+    --lg-ring: 14px;
+    --lg-lens: 1.055;
+    --lg-blur: 8px;
+    --lg-sat: 150%;
+    --lg-disp-w: 1.2px;
+    --lg-disp-a: 0.18;
+    --lg-tint: rgba(255, 255, 255, 0.055);
+    --lg-rim: rgba(255, 255, 255, 0.62);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg-0);
+    color: var(--fg);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+      "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  /* ---------------- 背景：必须有细节，折射才看得出来 ---------------- */
+  .bg {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    background:
+      radial-gradient(120% 90% at 15% 0%, #1a1440 0%, transparent 55%),
+      radial-gradient(90% 70% at 95% 10%, #062b3d 0%, transparent 60%),
+      radial-gradient(120% 100% at 50% 110%, #2a0f2e 0%, transparent 65%),
+      linear-gradient(160deg, #05060a 0%, #0a0d18 45%, #06070d 100%);
+  }
+
+  .blob {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(70px);
+    opacity: 0.75;
+    will-change: transform;
+  }
+  .blob.b1 { width: 46vmax; height: 46vmax; left: -10vmax; top: -8vmax;
+    background: radial-gradient(circle at 35% 35%, #4f46e5, #1e1b4b 70%);
+    animation: drift1 26s ease-in-out infinite alternate; }
+  .blob.b2 { width: 38vmax; height: 38vmax; right: -6vmax; top: 12vmax;
+    background: radial-gradient(circle at 60% 40%, #06b6d4, #083344 72%);
+    animation: drift2 31s ease-in-out infinite alternate; }
+  .blob.b3 { width: 40vmax; height: 40vmax; left: 32vmax; bottom: -16vmax;
+    background: radial-gradient(circle at 45% 55%, #ec4899, #3b0a2a 72%);
+    animation: drift3 37s ease-in-out infinite alternate; }
+
+  @keyframes drift1 { to { transform: translate3d(8vmax, 6vmax, 0) scale(1.12); } }
+  @keyframes drift2 { to { transform: translate3d(-7vmax, 9vmax, 0) scale(1.08); } }
+  @keyframes drift3 { to { transform: translate3d(5vmax, -8vmax, 0) scale(1.15); } }
+
+  /* 细网格 + 斜条纹：给透镜层提供可被「放大」的高频参照物 */
+  .grid {
+    position: absolute;
+    inset: -20%;
+    background-image:
+      linear-gradient(to right, rgba(255,255,255,0.13) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.13) 1px, transparent 1px);
+    background-size: 30px 30px;
+    mask-image: radial-gradient(ellipse 130% 120% at 50% 52%, #000 70%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 130% 120% at 50% 52%, #000 70%, transparent 100%);
+  }
+
+  .stripes {
+    position: absolute;
+    left: -10%;
+    right: -10%;
+    bottom: 6%;
+    height: 26vh;
+    background-image: repeating-linear-gradient(
+      90deg,
+      rgba(255,255,255,0.10) 0 2px,
+      transparent 2px 26px
+    );
+    transform: rotate(-4deg);
+    opacity: 0.5;
+    mask-image: linear-gradient(to right, transparent, #000 25%, #000 75%, transparent);
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 25%, #000 75%, transparent);
+  }
+
+  .watermark {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%) rotate(-3deg);
+    font-size: clamp(48px, 11vw, 148px);
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    color: rgba(255, 255, 255, 0.075);
+    white-space: nowrap;
+    user-select: none;
+    pointer-events: none;
+  }
+
+  /* ---------------- 布局 ---------------- */
+  .app {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 1fr 336px;
+    height: 100%;
+    height: 100dvh;
+  }
+
+  .stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 26px;
+    padding: 40px 28px;
+    overflow: hidden;
+  }
+
+  .hud {
+    position: absolute;
+    left: 24px;
+    top: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    max-width: min(72ch, 100%);
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255,255,255,0.045);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    white-space: nowrap;
+  }
+  .chip b { color: var(--fg); font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+  .dot.no { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+  .dot.warn { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+
+  .title-block {
+    text-align: center;
+    margin-bottom: 4px;
+  }
+  .banner {
+    display: inline-block;
+    margin-bottom: 14px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+    border: 1px solid rgba(110, 231, 255, 0.32);
+    background: rgba(110, 231, 255, 0.09);
+    color: #a5f3fc;
+  }
+  .title-block h1 {
+    margin: 0 0 8px;
+    font-size: clamp(22px, 2.4vw, 30px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    background: linear-gradient(92deg, #fff, #a5b4fc 40%, #67e8f9 70%, #f9a8d4);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .title-block p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.7;
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ---------------- 玻璃组件 ---------------- */
+  .lg {
+    position: relative;
+    display: inline-block;
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform;
+  }
+  .lg[data-clickable] { cursor: pointer; }
+
+  .lg-shell {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 26px;
+    border-radius: var(--lg-radius);
+    overflow: hidden;
+    isolation: isolate;
+    -webkit-backface-visibility: hidden;
+    backface-visibility: hidden;
+    box-shadow:
+      0 14px 44px rgba(0, 0, 0, 0.34),
+      0 2px 6px rgba(0, 0, 0, 0.16);
+    transition: box-shadow 0.24s ease-out;
+  }
+
+  /* 1) 磨砂底 */
+  .lg-frost {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--lg-tint);
+    backdrop-filter: blur(var(--lg-blur)) saturate(var(--lg-sat));
+    -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(var(--lg-sat));
+    transition: background 0.2s ease-out;
+  }
+
+  /* 2) 边缘透镜
+        遮罩必须放在 backdrop 元素「自己」身上，且只能用 CSS 渐变：
+        - 祖先带 mask  → Chrome 直接跳过子元素的 backdrop-filter
+        - SVG data-URI mask → 同样打断 backdrop 采样
+        四层 linear-gradient 相加得到矩形环，外轮廓由 border-radius 裁圆角。 */
+  .lg-lens {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    transform: scale(var(--lg-lens));
+    transform-origin: center center;
+    backdrop-filter: blur(0px) saturate(calc(var(--lg-sat) * 1.15)) brightness(1.10);
+    -webkit-backdrop-filter: blur(0px) saturate(calc(var(--lg-sat) * 1.15)) brightness(1.10);
+    -webkit-mask-image:
+      linear-gradient(to bottom, #000 0 52%, transparent 100%),
+      linear-gradient(to top, #000 0 52%, transparent 100%),
+      linear-gradient(to right, #000 0 52%, transparent 100%),
+      linear-gradient(to left, #000 0 52%, transparent 100%);
+    mask-image:
+      linear-gradient(to bottom, #000 0 52%, transparent 100%),
+      linear-gradient(to top, #000 0 52%, transparent 100%),
+      linear-gradient(to right, #000 0 52%, transparent 100%),
+      linear-gradient(to left, #000 0 52%, transparent 100%);
+    -webkit-mask-size: 100% var(--lg-ring), 100% var(--lg-ring), var(--lg-ring) 100%, var(--lg-ring) 100%;
+    mask-size: 100% var(--lg-ring), 100% var(--lg-ring), var(--lg-ring) 100%, var(--lg-ring) 100%;
+    -webkit-mask-position: 0 0, 0 100%, 0 0, 100% 0;
+    mask-position: 0 0, 0 100%, 0 0, 100% 0;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+  }
+
+  /* 3) 色散 */
+  .lg-disp {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    mix-blend-mode: screen;
+    filter: blur(0.45px);
+    opacity: 1;
+    transition: opacity 0.2s ease-out;
+  }
+  .lg-disp.r {
+    box-shadow:
+      inset var(--lg-disp-w) 0 0 rgba(255, 58, 96, var(--lg-disp-a)),
+      inset 0 var(--lg-disp-w) 0 rgba(255, 58, 96, calc(var(--lg-disp-a) * 0.7));
+  }
+  .lg-disp.b {
+    box-shadow:
+      inset calc(var(--lg-disp-w) * -1) 0 0 rgba(56, 140, 255, var(--lg-disp-a)),
+      inset 0 calc(var(--lg-disp-w) * -1) 0 rgba(56, 140, 255, calc(var(--lg-disp-a) * 0.7));
+  }
+
+  /* 4) 镜面高光 */
+  .lg-sheen {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.20) 0%,
+      rgba(255, 255, 255, 0.055) 16%,
+      rgba(255, 255, 255, 0) 40%,
+      rgba(255, 255, 255, 0) 68%,
+      rgba(255, 255, 255, 0.09) 100%
+    );
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  /* 5) 描边环：content-box 差集，三家引擎各自的前缀/标准双写 */
+  .lg-border {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--lg-radius);
+    pointer-events: none;
+    padding: 1.5px;
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    mix-blend-mode: screen;
+    opacity: 0.85;
+    background: linear-gradient(
+      var(--lg-angle, 135deg),
+      rgba(255, 255, 255, 0) 0%,
+      rgba(255, 255, 255, 0.20) 30%,
+      rgba(255, 255, 255, 0.52) 62%,
+      rgba(255, 255, 255, 0) 100%
+    );
+  }
+
+  /* 6) 交互高光 */
+  .lg-glow {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--lg-radius);
+    pointer-events: none;
+    mix-blend-mode: overlay;
+    background-image: radial-gradient(circle at 50% 0%, rgba(255,255,255,0.9) 0%, rgba(255,255,255,0) 70%);
+    opacity: 0;
+    transition: opacity 0.18s ease-out;
+  }
+  .lg:hover .lg-glow { opacity: 0.3; }
+  .lg[data-pressed] .lg-glow { opacity: 0.6; }
+
+  .lg-content {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: #fff;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.2;
+  }
+
+  /* 降级对照：关掉透镜层 → 就是原库在 Safari/Firefox 的样子 */
+  .degraded .lg-lens,
+  .degraded .lg-disp { display: none; }
+
+  /* 尺寸变体 */
+  .lg--pill .lg-shell { padding: 11px 20px; }
+  .lg--pill .lg-content { font-size: 14px; }
+
+  .lg--icon .lg-shell { padding: 0; width: 56px; height: 56px; justify-content: center; border-radius: 50%; }
+  .lg--icon .lg-content { gap: 0; }
+
+  .lg--card .lg-shell { padding: 22px 24px; align-items: flex-start; }
+  .lg--card .lg-content { display: block; width: 300px; }
+
+  .lg--search .lg-shell { padding: 14px 20px; }
+  .lg--search .lg-content { width: 380px; }
+  .lg--search .lg-content svg { opacity: 0.75; flex: none; }
+  .lg--search .placeholder { color: rgba(255, 255, 255, 0.62); font-weight: 400; font-size: 14.5px; }
+
+  /* 卡片内部排版 */
+  .card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .avatar {
+    width: 44px; height: 44px; border-radius: 50%;
+    display: grid; place-items: center;
+    font-size: 14px; font-weight: 700; letter-spacing: 0.02em;
+    background: linear-gradient(135deg, #6366f1, #22d3ee);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255,255,255,0.4);
+  }
+  .card-name { font-size: 16px; font-weight: 650; }
+  .card-role { font-size: 12px; color: rgba(255,255,255,0.72); margin-top: 2px; }
+  .kv { display: flex; justify-content: space-between; gap: 16px; font-size: 12.5px; padding: 5px 0; }
+  .kv span:first-child { color: rgba(255, 255, 255, 0.66); }
+  .kv span:last-child { color: #fff; font-weight: 500; }
+
+  /* ---------------- 控制面板 ---------------- */
+  .panel {
+    position: relative;
+    height: 100%;
+    overflow-y: auto;
+    padding: 26px 22px 40px;
+    background: rgba(9, 11, 18, 0.72);
+    border-left: 1px solid var(--line);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    font-size: 13px;
+  }
+  .panel::-webkit-scrollbar { width: 8px; }
+  .panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+
+  .panel h2 {
+    margin: 0 0 4px;
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: 0.01em;
+  }
+  .panel .sub { margin: 0 0 20px; font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+
+  .field { margin-bottom: 18px; }
+  .field label {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 12px;
+    font-weight: 550;
+    color: rgba(255, 255, 255, 0.82);
+    margin-bottom: 8px;
+  }
+  .field label b { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--accent); font-weight: 600; }
+  .field .hint { font-size: 10.5px; color: rgba(255,255,255,0.38); margin-top: 6px; line-height: 1.5; }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 20px;
+    background: transparent;
+    cursor: pointer;
+    display: block;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px; border-radius: 99px;
+    background: linear-gradient(90deg, rgba(110,231,255,0.55), rgba(255,122,198,0.55));
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 15px; height: 15px; margin-top: -5.5px;
+    border-radius: 50%;
+    background: #fff;
+    border: 0;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.5), 0 0 0 3px rgba(110,231,255,0.16);
+  }
+  input[type="range"]::-moz-range-track {
+    height: 4px; border-radius: 99px;
+    background: linear-gradient(90deg, rgba(110,231,255,0.55), rgba(255,122,198,0.55));
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 15px; height: 15px; border: 0; border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.5), 0 0 0 3px rgba(110,231,255,0.16);
+  }
+
+  .seg {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--line);
+  }
+  .seg button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.62);
+    font: inherit;
+    font-size: 11px;
+    padding: 6px 2px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .seg button[aria-pressed="true"] {
+    background: rgba(110, 231, 255, 0.16);
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(110, 231, 255, 0.4);
+  }
+
+  .switch {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.035);
+    cursor: pointer;
+    margin-bottom: 10px;
+  }
+  .switch span { font-size: 12px; line-height: 1.45; }
+  .switch small { display: block; color: rgba(255,255,255,0.4); font-size: 10.5px; margin-top: 3px; }
+  .switch input { appearance: none; -webkit-appearance: none; width: 34px; height: 20px; border-radius: 99px; background: rgba(255,255,255,0.16); position: relative; cursor: pointer; flex: none; transition: background 0.18s; }
+  .switch input::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+    border-radius: 50%; background: #fff; transition: transform 0.18s;
+  }
+  .switch input:checked { background: rgba(110, 231, 255, 0.6); }
+  .switch input:checked::after { transform: translateX(14px); }
+
+  .caps {
+    margin-top: 22px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.03);
+    font-size: 11px;
+    line-height: 1.85;
+    color: rgba(255, 255, 255, 0.62);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    word-break: break-all;
+  }
+  .caps b { color: var(--accent); font-weight: 600; }
+
+  .legend {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    font-size: 11px;
+    color: rgba(255,255,255,0.45);
+    line-height: 1.75;
+  }
+  .legend code { color: rgba(255,255,255,0.7); font-size: 10.5px; }
+
+  @media (max-width: 900px) {
+    .app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+    .panel { height: auto; max-height: 46dvh; border-left: 0; border-top: 1px solid var(--line); }
+    .stage { padding: 70px 16px 24px; gap: 18px; }
+    .lg--card .lg-content { width: min(78vw, 300px); }
+    .lg--search .lg-content { width: min(80vw, 380px); }
+    .hud { left: 12px; top: 12px; font-size: 10.5px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .blob { animation: none; }
+    .lg { transition: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="bg" aria-hidden="true">
+  <div class="blob b1"></div>
+  <div class="blob b2"></div>
+  <div class="blob b3"></div>
+  <div class="grid"></div>
+  <div class="stripes"></div>
+  <div class="watermark">LIQUID&nbsp;GLASS</div>
+</div>
+
+<div class="app">
+  <main class="stage" id="stage">
+    <div class="hud" id="hud"></div>
+
+    <div class="title-block">
+      <div class="banner" id="banner"></div>
+      <h1>Liquid Glass · 跨引擎重写</h1>
+      <p>边缘折射不再依赖 Blink 私有的 <code>filter + backdrop-filter</code> 合成顺序<br>
+      同一套 CSS 在 Chrome / Safari / Firefox 上给出同一效果</p>
+    </div>
+
+    <div class="row" id="row-buttons"></div>
+    <div class="row" id="row-search"></div>
+    <div class="row" id="row-icons"></div>
+    <div class="row" id="row-card"></div>
+  </main>
+
+  <aside class="panel">
+    <h2>参数</h2>
+    <p class="sub">拖动即时生效，四个组件共享同一组变量。</p>
+
+    <div class="field">
+      <label>折射强度 <b id="v-disp">70</b></label>
+      <input id="s-disp" type="range" min="0" max="220" step="1" value="70">
+      <div class="hint">决定边缘环宽与透镜放大倍数</div>
+    </div>
+
+    <div class="field">
+      <label>磨砂 blur <b id="v-blur">8px</b></label>
+      <input id="s-blur" type="range" min="0" max="32" step="0.5" value="8">
+      <div class="hint">主 backdrop-filter 的模糊半径</div>
+    </div>
+
+    <div class="field">
+      <label>饱和度 <b id="v-sat">150%</b></label>
+      <input id="s-sat" type="range" min="80" max="300" step="5" value="150">
+      <div class="hint">backdrop 的 saturate 值</div>
+    </div>
+
+    <div class="field">
+      <label>色散 <b id="v-ab">0.18</b></label>
+      <input id="s-ab" type="range" min="0" max="1" step="0.01" value="0.18">
+      <div class="hint">红/蓝通道沿边缘分离的强度</div>
+    </div>
+
+    <div class="field">
+      <label>弹性 <b id="v-el">0.22</b></label>
+      <input id="s-el" type="range" min="0" max="1" step="0.01" value="0.22">
+      <div class="hint">鼠标靠近边缘时的跟手形变</div>
+    </div>
+
+    <div class="field">
+      <label>折射曲线</label>
+      <div class="seg" id="modes">
+        <button data-mode="standard" aria-pressed="true">standard</button>
+        <button data-mode="polar" aria-pressed="false">polar</button>
+        <button data-mode="prominent" aria-pressed="false">prominent</button>
+        <button data-mode="shader" aria-pressed="false">shader</button>
+      </div>
+      <div class="hint">不同的环宽 / 放大分布曲线</div>
+    </div>
+
+    <label class="switch">
+      <span>降级对照<small>关掉透镜层，还原旧版在 Safari / Firefox 的表现</small></span>
+      <input type="checkbox" id="degrade">
+    </label>
+
+    <label class="switch">
+      <span>深色玻璃<small>overLight 反相：用在亮背景上</small></span>
+      <input type="checkbox" id="overlight">
+    </label>
+
+    <div class="caps" id="caps"></div>
+
+    <div class="legend">
+      <code>backdrop-filter</code> 负责磨砂，<code>scale + mask</code> 负责边缘折射。<br>
+      透镜层采样的是「变换后」的屏幕区域，放大后边缘环内呈现被推移的背景 —— 这就是折射，三家引擎行为一致。
+    </div>
+  </aside>
+</div>
+
+<script>
+/* =================================================================
+   engine（与 React 版 src/engine.ts 同源，纯 JS 移植）
+   ================================================================= */
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+
+const PROFILES = {
+  standard:  { ringMul: 1.00, lensMul: 1.00, dispersion: 1.00 },
+  polar:     { ringMul: 1.30, lensMul: 1.15, dispersion: 1.20 },
+  prominent: { ringMul: 0.72, lensMul: 1.35, dispersion: 1.45 },
+  shader:    { ringMul: 1.05, lensMul: 1.05, dispersion: 1.00 },
+};
+
+function computeElastic(px, py, rect, elasticity, zone) {
+  zone = zone || 200;
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const dx = px - cx;
+  const dy = py - cy;
+  const edgeX = Math.max(0, Math.abs(dx) - rect.width / 2);
+  const edgeY = Math.max(0, Math.abs(dy) - rect.height / 2);
+  const edgeDist = Math.sqrt(edgeX * edgeX + edgeY * edgeY);
+  const proximity = edgeDist > zone ? 0 : 1 - edgeDist / zone;
+  const cd = Math.sqrt(dx * dx + dy * dy);
+  if (!cd || proximity === 0) return { scaleX: 1, scaleY: 1, tx: 0, ty: 0, proximity: 0 };
+  const nx = dx / cd, ny = dy / cd;
+  const e = clamp(elasticity, 0, 1);
+  const stretch = Math.min(cd / 300, 1) * e * proximity;
+  return {
+    scaleX: clamp(1 + Math.abs(nx) * stretch * 0.3 - Math.abs(ny) * stretch * 0.15, 0.82, 1.3),
+    scaleY: clamp(1 + Math.abs(ny) * stretch * 0.3 - Math.abs(nx) * stretch * 0.15, 0.82, 1.3),
+    tx: dx * e * 0.1 * proximity,
+    ty: dy * e * 0.1 * proximity,
+    proximity,
+  };
+}
+
+/* =================================================================
+   状态
+   ================================================================= */
+const state = {
+  disp: 70,
+  blur: 8,
+  sat: 150,
+  ab: 0.18,
+  elasticity: 0.22,
+  mode: "standard",
+  degrade: false,
+  overLight: false,
+};
+
+const pointer = { x: -9999, y: -9999 };
+const glasses = [];
+
+/* =================================================================
+   构造玻璃元素
+   ================================================================= */
+function createGlass(opts) {
+  const root = document.createElement(opts.tag || "div");
+  root.className = "lg " + (opts.className || "");
+  root.style.setProperty("--lg-radius", opts.radius || "999px");
+  if (opts.clickable) root.setAttribute("data-clickable", "");
+
+  const shell = document.createElement("div");
+  shell.className = "lg-shell";
+
+  const frost = document.createElement("span");
+  frost.className = "lg-frost";
+  frost.setAttribute("aria-hidden", "true");
+
+  const lens = document.createElement("span");
+  lens.className = "lg-lens";
+  lens.setAttribute("aria-hidden", "true");
+
+  const dispR = document.createElement("span");
+  dispR.className = "lg-disp r";
+  dispR.setAttribute("aria-hidden", "true");
+  const dispB = document.createElement("span");
+  dispB.className = "lg-disp b";
+  dispB.setAttribute("aria-hidden", "true");
+
+  const sheen = document.createElement("span");
+  sheen.className = "lg-sheen";
+  sheen.setAttribute("aria-hidden", "true");
+
+  const content = document.createElement("div");
+  content.className = "lg-content";
+  content.innerHTML = opts.html || "";
+
+  shell.append(frost, lens, dispR, dispB, sheen, content);
+
+  const border = document.createElement("span");
+  border.className = "lg-border";
+  border.setAttribute("aria-hidden", "true");
+
+  const glow = document.createElement("span");
+  glow.className = "lg-glow";
+  glow.setAttribute("aria-hidden", "true");
+
+  root.append(shell, border, glow);
+
+  if (opts.clickable) {
+    root.addEventListener("pointerdown", () => root.setAttribute("data-pressed", ""));
+    const clear = () => root.removeAttribute("data-pressed");
+    window.addEventListener("pointerup", clear, { passive: true });
+    window.addEventListener("pointercancel", clear, { passive: true });
+    root.addEventListener("click", () => {
+      root.animate(
+        [{ transform: "scale(0.965)" }, { transform: "scale(1)" }],
+        { duration: 260, easing: "cubic-bezier(0.22,1,0.36,1)" }
+      );
+    });
+  }
+
+  const entry = { root, shell, lens, rect: null, radius: opts.radiusPx || 999 };
+  glasses.push(entry);
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      entry.rect = shell.getBoundingClientRect();
+      updateMask(entry);
+    });
+    ro.observe(shell);
+  }
+
+  return root;
+}
+
+/* 圆角实际像素值 */
+function radiusPx(el, cssRadius) {
+  if (cssRadius === "50%") return 9999;
+  const v = parseFloat(cssRadius);
+  return Number.isFinite(v) ? v : 999;
+}
+
+/* 折射几何：环宽跟短边走，放大倍数跟强度走 */
+function refractGeometry(w, h) {
+  const shortSide = Math.max(24, Math.min(w, h));
+  const prof = PROFILES[state.mode] || PROFILES.standard;
+  const t = Math.pow(clamp(state.disp / 220, 0, 1), 0.7);
+  const ring = clamp(7, shortSide * (0.14 + t * 0.14) * prof.ringMul, shortSide * 0.36);
+  const lens = 1 + t * 0.34 * prof.lensMul;
+  return { ring, lens };
+}
+
+function updateMask(entry) {
+  const r = entry.rect;
+  if (!r || r.width < 2 || r.height < 2) return;
+  const { ring } = refractGeometry(r.width, r.height);
+  entry.root.style.setProperty("--lg-ring", ring.toFixed(1) + "px");
+  entry.root.style.setProperty("--lg-lens", refractGeometry(r.width, r.height).lens.toFixed(4));
+}
+
+/* =================================================================
+   参数 → CSS 变量
+   ================================================================= */
+function applyParams() {
+  const prof = PROFILES[state.mode] || PROFILES.standard;
+  const dispersion = clamp(state.ab, 0, 1) * prof.dispersion;
+  const dispW = 0.5 + dispersion * 2.4;
+  const dispA = 0.34 * dispersion;
+
+  const rootStyle = document.documentElement.style;
+  rootStyle.setProperty("--lg-blur", state.blur.toFixed(2) + "px");
+  rootStyle.setProperty("--lg-sat", state.sat.toFixed(0) + "%");
+  rootStyle.setProperty("--lg-disp-w", dispW.toFixed(2) + "px");
+  rootStyle.setProperty("--lg-disp-a", dispA.toFixed(3));
+  rootStyle.setProperty(
+    "--lg-tint",
+    state.overLight ? "rgba(8, 10, 14, 0.44)" : "rgba(255, 255, 255, 0.055)"
+  );
+
+  document.body.classList.toggle("degraded", state.degrade);
+
+  for (const g of glasses) {
+    g.rect = g.shell.getBoundingClientRect();
+    updateMask(g);
+  }
+
+  document.getElementById("v-disp").textContent = String(state.disp);
+  document.getElementById("v-blur").textContent = state.blur.toFixed(1) + "px";
+  document.getElementById("v-sat").textContent = state.sat + "%";
+  document.getElementById("v-ab").textContent = state.ab.toFixed(2);
+  document.getElementById("v-el").textContent = state.elasticity.toFixed(2);
+}
+
+/* =================================================================
+   跟手：rAF 节流
+   ================================================================= */
+let rafId = null;
+
+function tick() {
+  rafId = null;
+  for (const g of glasses) {
+    if (!g.rect) g.rect = g.shell.getBoundingClientRect();
+    const e = computeElastic(pointer.x, pointer.y, g.rect, state.elasticity, 220);
+    g.root.style.transform =
+      "translate(" + e.tx.toFixed(2) + "px," + e.ty.toFixed(2) + "px) " +
+      "scale(" + e.scaleX.toFixed(4) + "," + e.scaleY.toFixed(4) + ")";
+
+    // 边缘越近，描边越亮
+    g.root.style.setProperty("--lg-angle", (135 + (pointer.x - g.rect.left) * 0.12).toFixed(1) + "deg");
+    const border = g.root.querySelector(".lg-border");
+    if (border) border.style.opacity = String(0.72 + e.proximity * 0.28);
+  }
+}
+
+function schedule() {
+  if (rafId !== null) return;
+  rafId = requestAnimationFrame(tick);
+}
+
+window.addEventListener(
+  "pointermove",
+  (e) => {
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+    schedule();
+  },
+  { passive: true }
+);
+
+window.addEventListener("scroll", () => {
+  for (const g of glasses) g.rect = g.shell.getBoundingClientRect();
+  schedule();
+}, { passive: true });
+
+window.addEventListener("resize", () => {
+  for (const g of glasses) g.rect = g.shell.getBoundingClientRect();
+  applyParams();
+  schedule();
+});
+
+/* =================================================================
+   能力探测 + HUD
+   ================================================================= */
+function detect() {
+  const ua = navigator.userAgent;
+  const lower = ua.toLowerCase();
+  const isGecko = lower.includes("firefox");
+  const isIOSWebKit = /iphone|ipad|ipod/.test(lower) && !lower.includes("fxios");
+  const isWebKit =
+    (lower.includes("safari") && !lower.includes("chrome") && !lower.includes("chromium")) ||
+    isIOSWebKit ||
+    (lower.includes("applewebkit") && !/chrome|chromium|edg\//.test(lower));
+  const isBlink = !isGecko && !isWebKit && /chrome|chromium|edg\//.test(lower);
+
+  const supports = (p, v) => {
+    try { return CSS.supports(p, v); } catch { return false; }
+  };
+
+  let name = "Unknown";
+  if (isGecko) name = "Firefox (Gecko)";
+  else if (isWebKit) name = "Safari / WebKit";
+  else if (isBlink) name = "Chrome / Edge (Blink)";
+
+  return {
+    name,
+    isGecko, isWebKit, isBlink,
+    bd: supports("backdrop-filter", "blur(1px)"),
+    bdWk: supports("-webkit-backdrop-filter", "blur(1px)"),
+    mask: supports("mask-image", "linear-gradient(#000,#000)"),
+    maskComp: supports("mask-composite", "exclude"),
+    wkMaskComp: supports("-webkit-mask-composite", "xor"),
+    ua,
+  };
+}
+
+function renderHud(caps) {
+  const dot = (ok) => '<span class="dot' + (ok ? "" : " no") + '"></span>';
+  const parts = [
+    '<span class="chip"><span class="dot"></span>引擎 <b>' + caps.name + "</b></span>",
+    '<span class="chip">' + dot(caps.bd || caps.bdWk) + "backdrop-filter <b>" +
+      (caps.bd ? "标准" : caps.bdWk ? "-webkit-" : "无") + "</b></span>",
+    '<span class="chip">' + dot(caps.maskComp || caps.wkMaskComp) + "mask-composite <b>" +
+      (caps.maskComp ? "exclude" : caps.wkMaskComp ? "xor" : "no") + "</b></span>",
+  ];
+  document.getElementById("hud").innerHTML = parts.join("");
+  document.getElementById("banner").textContent =
+    caps.isGecko ? "当前引擎：Firefox / Gecko — 旧版在这里看不到任何边缘折射"
+    : caps.isWebKit ? "当前引擎：Safari / WebKit — 旧版在这里会丢掉位移层"
+    : "当前引擎：Chromium / Blink — 旧版唯一能跑的目标";
+
+  document.getElementById("caps").innerHTML =
+    "UA: " + caps.ua.replace(/</g, "&lt;") + "<br>" +
+    "mask-image: <b>" + (caps.mask ? "yes" : "no") + "</b> · " +
+    "mask-composite: <b>" + (caps.maskComp ? "exclude" : caps.wkMaskComp ? "xor" : "none") + "</b>";
+}
+
+/* =================================================================
+   装配页面
+   ================================================================= */
+const ICONS = {
+  search:
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>',
+  heart:
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 20s-7-4.4-7-9.4A4.6 4.6 0 0 1 12 7a4.6 4.6 0 0 1 7 3.6C19 15.6 12 20 12 20Z"/></svg>',
+  share:
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg>',
+  plus:
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+};
+
+function mount() {
+  // 胶囊按钮组
+  const btnRow = document.getElementById("row-buttons");
+  ["登录", "开始使用", "播放", "设置"].forEach((label, i) => {
+    const el = createGlass({
+      className: "lg--pill",
+      radius: "999px",
+      radiusPx: 999,
+      clickable: true,
+      html: '<span style="padding:2px 4px">' + label + "</span>",
+    });
+    btnRow.appendChild(el);
+  });
+
+  // 搜索栏
+  const searchRow = document.getElementById("row-search");
+  searchRow.appendChild(
+    createGlass({
+      className: "lg--search",
+      radius: "999px",
+      radiusPx: 999,
+      clickable: true,
+      html: ICONS.search + '<span class="placeholder">搜索组件、文档或命令…</span>',
+    })
+  );
+
+  // 圆形图标按钮
+  const iconRow = document.getElementById("row-icons");
+  [ICONS.heart, ICONS.share, ICONS.plus].forEach((svg) => {
+    iconRow.appendChild(
+      createGlass({
+        className: "lg--icon",
+        radius: "50%",
+        radiusPx: 9999,
+        clickable: true,
+        html: svg,
+      })
+    );
+  });
+
+  // 信息卡（折射最明显）
+  const cardRow = document.getElementById("row-card");
+  cardRow.appendChild(
+    createGlass({
+      className: "lg--card",
+      radius: "28px",
+      radiusPx: 28,
+      clickable: true,
+      html:
+        '<div class="card-head">' +
+          '<div class="avatar">JD</div>' +
+          '<div><div class="card-name">John Doe</div><div class="card-role">Software Engineer</div></div>' +
+        "</div>" +
+        '<div class="kv"><span>Email</span><span>john@example.com</span></div>' +
+        '<div class="kv"><span>Location</span><span>San Francisco</span></div>' +
+        '<div class="kv"><span>Joined</span><span>March 2023</span></div>',
+    })
+  );
+
+  // 尺寸就绪后统一刷新
+  requestAnimationFrame(() => {
+    for (const g of glasses) g.rect = g.shell.getBoundingClientRect();
+    applyParams();
+  });
+}
+
+/* 控制绑定 */
+function bindControls() {
+  const bind = (id, key, parse) => {
+    const el = document.getElementById(id);
+    el.addEventListener("input", () => {
+      state[key] = parse(el.value);
+      applyParams();
+    });
+  };
+  bind("s-disp", "disp", Number);
+  bind("s-blur", "blur", Number);
+  bind("s-sat", "sat", Number);
+  bind("s-ab", "ab", Number);
+  bind("s-el", "elasticity", Number);
+
+  document.getElementById("modes").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-mode]");
+    if (!btn) return;
+    state.mode = btn.dataset.mode;
+    [...document.querySelectorAll("#modes button")].forEach((b) =>
+      b.setAttribute("aria-pressed", String(b === btn))
+    );
+    applyParams();
+  });
+
+  document.getElementById("degrade").addEventListener("change", (e) => {
+    state.degrade = e.target.checked;
+    applyParams();
+  });
+
+  document.getElementById("overlight").addEventListener("change", (e) => {
+    state.overLight = e.target.checked;
+    applyParams();
+  });
+}
+
+/* 启动 */
+const caps = detect();
+renderHud(caps);
+mount();
+bindControls();
+applyParams();
+schedule();
+
+// 暴露给自动化测试
+window.__lgx = { state, caps, glasses, applyParams, refractGeometry, computeElastic };
+</script>
+</body>
+</html>

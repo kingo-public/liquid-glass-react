@@ -176,6 +176,19 @@ is naturally wider around rounded corners.
 geometry consistency: ring spread=0.00px, lens spread=0.0000 -> identical
 ```
 
+To reproduce locally:
+
+```bash
+pip install playwright pillow numpy
+python -m playwright install chromium firefox webkit
+python -m playwright install-deps webkit      # Linux only
+python scripts/verify-cross-engine.py
+```
+
+The script drives `examples/cross-engine.html` — open that file directly to play with
+the parameters (the "降级对照 / fallback" toggle turns the lens layer off, which is what
+Safari and Firefox used to get).
+
 The ring/scale values come out identical on all three engines, and with a striped
 stand-in for the backdrop the rim fills while the centre stays punched out — evidence
 that the geometry layer is correct on Gecko and WebKit independently of GPU compositing.
